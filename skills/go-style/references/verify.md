@@ -92,6 +92,12 @@ func TestLookupDoesNotAllocate(t *testing.T) {
 }
 ```
 
+- Do not call `t.Parallel()` in a test that calls `testing.AllocsPerRun`: the
+  runtime panics because concurrent tests skew allocation counts.
+- Never loosen a zero-allocation test to `n <= 1` or `n <= 3` to hide fixture
+  noise (such as a growing in-memory slice or one-time scanner setup). Use a
+  fixed/discard fixture and a `Reset` method so the test asserts strict `n == 0`.
+
 ## Measuring complexity
 
 `gocyclo` and `gocognit` ship inside golangci-lint. Measure with a throwaway
@@ -149,3 +155,7 @@ Run the same command against a worktree of the base to report before and after.
 - **Removing a deduplication mark** that only applied in a rare case, and applying
   it always, costs a store and load per check. Keep rare-case work in the rare case.
 - **Cloning on the cold path** is fine; cloning per hot call is not.
+- **Pooled cap-1 reply channels vs `sync.Cond.Broadcast`.** Embedding a cap-1
+  `done chan struct{}` inside a `sync.Pool` submitter stays `0 allocs/op` in
+  steady state, supports `select` on `ctx.Done()`, and avoids `Broadcast`
+  thundering herds when many goroutines share a batch committer.

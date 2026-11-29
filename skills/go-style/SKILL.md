@@ -102,6 +102,15 @@ accept a different API".
 - **Make the zero value useful** where it is natural.
 - **Prefer immutable shared values** and publish new snapshots, over locks around
   shared mutable state, when readers dominate.
+- **Validate before growing buffers, and stick errors on writers.** Check input
+  kinds, lengths and offset overflow before calling `slices.Grow` or mutating
+  reusable buffers. On stateful writers or appenders, record a sticky error after
+  a failed flush or finalize so callers cannot silently append into a broken
+  stream.
+- **Close before overwriting resource handles.** When a type holds an
+  `io.Closer` or stream that can be replaced or fail mid-operation, funnel every
+  error and replacement path through one small close helper so handles cannot
+  leak, and assert zero leaks in tests.
 
 Measure the API, not just the implementation: compare allocs/op and throughput
 against the API you are replacing. [references/examples.md](references/examples.md)
@@ -188,8 +197,11 @@ before-and-after refactors that show the style.
   `Remove` should too; don't mutate a value copy outside the branch that stores
   it back.
 - Comment the why, not the what. Match the surrounding comment density.
-- Standard library first (`slices`, `maps`, `strings`, `math/bits`) before
-  hand-written helpers.
+- **Standard library first.** Reach for stdlib packages and idioms (`slices`,
+  `maps`, `cmp`, `bytes`, `strings`, `strconv`, `math/bits`, `errors`, `io`,
+  `sync`, `context.WithoutCancel`) before writing custom helpers, double-pointer
+  wrappers or multi-method coordinator structs. Prioritize simplicity and
+  maintainability over cleverness.
 - Never hand-edit generated code.
 
 ## When reviewing or refactoring
@@ -204,8 +216,11 @@ before-and-after refactors that show the style.
 3. Measure complexity to find the worst functions; fix those first.
 4. Audit tests for false confidence and redundancy: verify each assertion
    actually triggers the branch it claims to prove (e.g. overlapping inputs when
-   testing cache reuse), and drop unit tests of trivial unexported helpers
-   already covered through the real entry point.
+   testing cache reuse), synchronize fault toggles deterministically rather than
+   racing atomic flips against in-flight goroutines, prefer progress/invariant
+   assertions over tight wall-clock thresholds under `-race`, run `-race -count=5`
+   on concurrent code, and drop unit tests of trivial unexported helpers already
+   covered through the real entry point.
 5. Refactor in small steps, running focused tests after each.
 6. Keep behaviour identical: same results, same budgets and fallbacks, same
    allocation guarantees. Change behaviour only as a separate, stated decision.
