@@ -1,6 +1,6 @@
 ---
 name: go-style
-description: Write, review or refactor Go code that is easy to read and still fast. Keeps functions small with low cyclomatic and cognitive complexity, puts performance into API design and data layout rather than clever code, and proves changes with benchmarks, allocation counts and escape analysis. Use this skill whenever you write new Go code, design a Go API (especially readers, decoders, parsers, iterators or anything on a hot path), refactor or simplify existing Go, review a Go diff, or are told Go code is too complex, hard to maintain, slow or allocating too much, even if the request does not mention style. DO NOT load it for other languages, or for Go questions with no code to write or review.
+description: Write, review or refactor Go code that is easy to read and still fast. Make the behaviour clear in the implementation, keep control flow simple, design performance into the API and data layout, and verify changes with benchmarks, allocation counts and escape analysis. Use this skill whenever you write new Go code, design a Go API (especially readers, decoders, parsers, iterators or anything on a hot path), refactor or simplify existing Go, review a Go diff, or are told Go code is too complex, hard to maintain, slow or allocating too much, even if the request does not mention style. DO NOT load it for other languages, or for Go questions with no code to write or review.
 ---
 
 # Go style: readable and fast
@@ -26,12 +26,35 @@ Ousterhout, "Define errors out of existence".
 3. **Allocations on the hot path.** Each allocation costs twice: once to allocate,
    once for the garbage collector. The collector may be fast, "but not allocating
    will always be faster."
-4. **Work per unit of input.** Touch each byte once and make calls per token or
-   record, not per byte.
+4. **Work per unit of input.** Minimise total work. Two bulk scans can be
+   cheaper than one pass that makes a call for every byte.
 5. **Micro-optimisations** (manual inlining, bit tricks, avoiding bounds checks),
    only on a path a profile shows is hot, and only with a benchmark proving the gain.
 
 If a change is not justified at the level above, do not make it.
+
+## Design from behaviour
+
+Describe the rule in plain English before choosing types or helpers. For example:
+“Prefer the same key, then the lowest source index.” A reader should be able
+to recover that rule from the implementation without tracing indices through
+a loop or opening the tests.
+
+- **Make the algorithm visible.** Write the main path in the order the reader
+  would explain it. Keep policy at one level and details such as byte offsets,
+  storage and traversal at the next. Extract a helper when it names a decision
+  or hides a detail the caller no longer needs to know. Leave obvious Go alone.
+- **Separate deciding from doing.** Find a candidate, prove it applies, then
+  commit the result. If a shortcut declines, leave the ordinary path a valid
+  input and reuse any work that is still correct.
+- **Make progress local.** If two passes read the same matches, give each its
+  own cursor. Don't rely on a receiver being passed by value to protect shared
+  state. Names like `peek` and `take` should tell the reader what advances.
+- **Use the same language in tests.** Name table cases after the behaviour,
+  including conflicts, ties and misses. Test the choice through the real entry
+  point, not the sequence of private calls. No BDD framework is needed.
+
+See [the selection example](references/examples.md#14-make-the-selection-rule-visible).
 
 ## Separate hot and cold paths
 
@@ -52,10 +75,9 @@ collector" when the API forces every result onto the heap. Shape it so the fast
 path is the natural one; a 2-10x gain is often available "if you're prepared to
 accept a different API".
 
-- **Do not return values that must escape.** Returning a primitive through an
-  `interface{}`/`any`, a fresh string, a map or a pointer to a new struct per item
-  forces an allocation per call (`encoding/json.Decoder.Token` is the classic
-  "garbage factory"). Return a concrete type, or a view such as `[]byte`, and let
+- **Avoid forcing results onto the heap.** Boxing a value in `any` or returning
+  a fresh string, map or pointer per item can force allocations. Check the real
+  caller. Return a concrete type or a view such as `[]byte`, and let
   the caller convert only what it needs.
 - **Return views, not copies,** when the caller only needs to read. Document how
   long the view is valid ("valid until the next call", like `bufio.Scanner.Bytes`).
@@ -75,10 +97,9 @@ accept a different API".
   `s.Err()`. Use sentinel results on the slow path (`Extend` returns 0, then the
   caller asks for the error) so the inner loop has no error branches. Treat
   `io.EOF` like any other terminal condition.
-- **Count work per unit of input.** Process each byte once, make function calls
-  per token or record rather than per byte, and remove intermediate copies.
-  Moving from per-byte to per-token calls is often the second biggest win after
-  removing allocations.
+- **Remove work first.** Before building an index, check whether the result is
+  already known. Before building a second map, ask whether the input already
+  answers the lookup. Avoid repeating a search when a fast path declines.
 - **Follow the bytes end-to-end.** Don't decode, convert and re-encode data that
   arrives in the format it leaves in and isn't inspected in between; pass it
   through as `[]byte` / `json.RawMessage`. Don't optimise a converter the caller
@@ -120,14 +141,17 @@ shows these shapes side by side.
 
 Only after the API and big-O are right, and a profile shows the loop is hot:
 
-- A `switch` over a state compiles to a chain of comparisons. Small methods per
-  state, chosen through a `func` field (`d.state = (*Decoder).stateValue`), keep
-  each state readable and can remove that dispatch.
-- Move a check into the function that uses the value so the compiler can prove
-  bounds checks unnecessary, and keep the entry point under the inlining budget
-  (80; a call costs about 52). Check with `go build -gcflags=-m=2`.
-- Merging two functions to avoid a call can win 5-15% on a per-token path, at the
-  cost of deeper nesting. Do it only with a benchmark, and say why in a comment.
+- **Inlining is a means, not a target.** Separate uncommon work from a small
+  common path when that also clarifies the code. Check `can inline` on the
+  helper and `inlining call to` at the relevant caller. Compiler budgets and
+  `switch` lowering vary. Measure the whole operation on the target build.
+- Keep useful guards. Removing a length check can make the caller inline but
+  force it to construct slices on every mismatch. If keeping a loop together
+  avoids a measured regression, leave a comment explaining why it stays together.
+- Choose the unit of iteration deliberately. Use plain `range` for a slice,
+  `slices.Backward` for a reverse walk, or `iter.Seq`/`iter.Seq2` to share a
+  traversal rule. On hot paths check the consumer too: yielding once per block
+  can cost more than processing a whole run.
 
 As Cheney puts it: do not reach for these tricks "without addressing the big O
 effects in your api. It won't move the needle."
@@ -152,11 +176,13 @@ call is fine above that; nesting is not.
   three functions, not one.
 - **Avoid boolean flag parameters.** If one is the clearest option, give it a
   meaningful name and explain it at the call site.
-- **Use lookup tables** (`map[string]Kind`, `[256]bool`) instead of chains of
-  string or byte comparisons.
 
 ## Shape data for the reader and the CPU
 
+- **Choose storage by access pattern.** A table can centralise a fixed rule
+  such as whitespace classification. For dense indexes consider a slice; for
+  sparse matches produced and consumed in order, walk just the matches. Use a
+  map when you need arbitrary lookup.
 - **Group parallel slices into a slice of structs.** Four slices indexed by the
   same ID are one struct. It reads better and usually improves locality.
 - **Give a repeated mechanism its own small type.** If the same counter-wrap,
@@ -171,7 +197,8 @@ call is fine above that; nesting is not.
 Never claim a change is faster, slower or allocation-free without measuring it.
 Before changing performance-sensitive code:
 
-1. Save a `benchstat` baseline of the relevant benchmarks.
+1. Pick representative hits, early and late misses, and a case that challenges
+   the optimisation's assumption. Save a baseline before changing the code.
 2. Make the change, then compare. Report significant differences with numbers.
 3. Diff `go build -gcflags=-m` output against the base for new heap escapes.
 4. Keep or add `testing.AllocsPerRun` tests for paths that promise zero allocations.
@@ -213,7 +240,9 @@ before-and-after refactors that show the style.
    shared sentinel slices, scratch reuse) without a profile showing the item is a
    real share of the path's budget—saving 1-3 allocs on a 100+ alloc/op path is
    over-optimisation.
-3. Measure complexity to find the worst functions; fix those first.
+3. Read the main function without opening its helpers. Can you explain the
+   decisions, what changes state and what happens on failure? Use complexity
+   scores to find difficult code, not to justify splitting it into wrappers.
 4. Audit tests for false confidence and redundancy: verify each assertion
    actually triggers the branch it claims to prove (e.g. overlapping inputs when
    testing cache reuse), synchronize fault toggles deterministically rather than

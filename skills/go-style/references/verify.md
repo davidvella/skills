@@ -4,7 +4,20 @@ Commands and pitfalls for proving a Go change keeps its performance. Replace
 `./pkg/foo` with the package you are changing. Run benchmarks on an otherwise
 idle machine, and keep the baseline and comparison runs on the same machine.
 
+## Decide what must stay true
+
+Write down the observable rule and what a caller may rely on before changing
+it. For a refactor, run the same inputs through the old and new entry points.
+Check values, errors and side effects, including what a failed call leaves for
+the next call. Cover fresh and reused receivers when state survives a call.
+
+For encoders, distinguish “the consumer can replay it” from “the bytes match”.
+Check both when both matter. If order is unspecified for part of the output,
+normalise only that part. Don't sort the whole result to make a test pass.
+
 ## Benchmarks with benchstat
+
+For a first comparison, collect samples before and after the change:
 
 ```shell
 go install golang.org/x/perf/cmd/benchstat@latest   # once, if missing
@@ -18,12 +31,20 @@ go test -run '^$' -bench . -benchmem -count=6 ./pkg/foo > /tmp/after.txt
 benchstat /tmp/before.txt /tmp/after.txt
 ```
 
-- Use `-count=6` or more; benchstat needs several samples to report significance.
-  A `~` means no significant difference.
-- Shorten long suites with `-benchtime=200ms` rather than fewer counts.
+- Choose cases before measuring. Include the intended win, an early rejection
+  and a late one. For example, if a shortcut assumes aligned keys, rename the
+  last key after a large unchanged value. Time the failed attempt **and** the
+  fallback. Exercise both sides of any cutoff and the cutoff itself.
+- Use short runs to screen ideas. Confirm important results with at least six
+  samples per side. With both versions available, alternate `-count=1` runs
+  on the same inputs, appending to separate files. Record the Go version, CPU
+  and build flags. A `~` means no significant difference was detected, not that
+  the two versions are equivalent.
 - `-bench` patterns are split on `/` per sub-benchmark level, so an alternation
   such as `A/(x|y)/n=1` may match nothing. Run separate patterns instead.
-- Report time, B/op and allocs/op. Allocations often matter more than ns/op.
+- Report time, B/op and allocs/op separately. Fewer allocations can cost more
+  bytes. If scratch grows with input size, check what a small request retains
+  after a large one; warm B/op doesn't measure that.
 - Verify benchmark fixtures populate the default production fields. Leaving a
   default-on field empty hides its entire subsystem from both benchmarks and
   profiles.
@@ -46,19 +67,34 @@ the tree and the base build fails or measures the wrong code.
 go build -gcflags=-m ./pkg/foo 2>&1 | grep -E 'moved to heap|escapes to heap|func literal escapes'
 ```
 
-Compare the output for the base and your change. A new `moved to heap` or
-`func literal escapes` on a hot path is a new allocation per call. Lines such as
-`append escapes to heap` for reusable buffers are expected: they only allocate
-when the buffer grows. Note that `make([]T, n) does not escape` with a
-non-constant `n` still heap-allocates via `runtime.makeslice`; confirm stack
-allocation with `-benchmem` or `-gcflags=-S`, not `-gcflags=-m` alone.
+Compare the output for the base and your change. Investigate new reports of
+`moved to heap` or `func literal escapes` on the measured path. A closure may
+escape in a standalone helper but not at an inlined call site. An `append` may
+only allocate on growth. Confirm the effect at the call site with `-benchmem`
+or `testing.AllocsPerRun`; compiler diagnostics aren't allocation counts.
 
-Check inlining of small hot helpers:
+## Inlining at the call site
+
+Build the package containing the caller with the flags you actually ship:
 
 ```shell
-go build -gcflags=-m ./pkg/foo 2>&1 | grep -E 'can inline|inlining call to'
-go build -gcflags=-m=2 ./pkg/foo 2>&1 | grep 'cannot inline'   # shows the cost and budget
+go build -gcflags=-m=2 ./pkg/foo 2> /tmp/compiler.txt
+grep -E 'can inline|cannot inline|inlining call to' /tmp/compiler.txt
 ```
+
+`can inline` describes a function. `inlining call to` names a particular use;
+check the file and line, especially for closures, iterator bodies and generic
+helpers. Diagnostic wording and costs depend on the toolchain. If a profile
+still shows a surprising cost, inspect the **caller** in the built binary:
+
+```shell
+go test -c -o /tmp/pkg.test ./pkg/foo
+go tool objdump -s 'foo\.\(\*reader\)\.read$' /tmp/pkg.test
+```
+
+Substitute a caller that is linked into the binary. Check whether the call is
+inside the loop or paid just once per run. A lower score or one fewer call is
+not a result to ship: compare end-to-end time and allocations.
 
 ## Profiling
 
@@ -75,6 +111,10 @@ measure, keep it or revert it. Do not combine `-cpuprofile` with
 `-memprofilerate=1`: per-allocation stack sampling floods the CPU profile with
 `runtime.profilealloc` and `tracebackPCs`. Run CPU and memory profiles
 separately.
+
+For a rejected optimisation, keep the smallest counterexample and the reason
+it lost in the project's own notes. When revisiting it, state what changed in
+the hypothesis and rerun the counterexample. Don't fit a cutoff to a fixture.
 
 ## Allocation tests
 
@@ -137,16 +177,15 @@ Run the same command against a worktree of the base to report before and after.
 
 ## Pitfalls seen in practice
 
-- **Range-over-func iterators** (`iter.Seq`) can escape to the heap when the
-  iterator is not inlined, adding an allocation per call. On hot or rebuild-heavy
-  paths, use a plain loop or a small method, and check with `-gcflags=-m`.
-- **Closures and method values** passed to `slices.ContainsFunc` and similar can
-  allocate on a hot path. A plain loop is as readable and cannot escape.
+- **Range-over-func iterators** (`iter.Seq`, `iter.Seq2`) can inline into one
+  caller but allocate in another. Compare a direct loop with the real consumer,
+  including captured state, early exits and stacked iterators. Check both hits
+  and misses on paths that promise zero allocations.
 - **Splitting a hot accessor** into "fast check, else slow load" keeps the fast
   part small enough to inline. Merging everything into one function can push it
   over the inlining budget.
-- **Extra call levels** in a per-attribute or per-element read add a few
-  nanoseconds each. On a tens-of-nanoseconds path that is a 10% regression.
+- **Extra calls** matter more in a per-element loop than once per request.
+  Check where they occur before flattening the code.
 - **`m[string(b)]`** with a `[]byte` key does not allocate for a lookup. Only
   inserting a new key allocates. Reuse the byte buffer for building keys.
 - **`clear` on a slice of pointers** calls into the runtime; it is not free for a
