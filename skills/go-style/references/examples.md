@@ -1,7 +1,7 @@
 # Before-and-after examples
 
-Each example shows a common shape of hard-to-read Go and the refactor that keeps
-behaviour and performance. Names are illustrative.
+These examples illustrate refactorings. Check behaviour and measure performance
+in your own callers before adopting them.
 
 ## Contents
 
@@ -12,12 +12,13 @@ behaviour and performance. Names are illustrative.
 5. Give a repeated mechanism its own type
 6. Let the caller own memory
 7. Keep the hot accessor inlinable
-8. Plain loops over closures on hot paths
+8. Share a traversal rule, not just a loop
 9. Return a view, not a boxed value
 10. Keep the buffer behind a window, not io.Reader
 11. Define errors out of the inner loop
 12. Layer a convenient API over a fast one
 13. One small method per state
+14. Make the selection rule visible
 
 ## 1. Name a multi-term condition
 
@@ -241,8 +242,8 @@ if s.versionStamp == 0 {
 }
 ```
 
-After: one small type, written and explained once. Its methods inline, so it
-costs nothing.
+After: one small type, written and explained once. Check whether its methods
+inline at the hot call sites.
 
 ```go
 // marks is a set of small integers that empties in O(1) by advancing a
@@ -302,8 +303,7 @@ func (ix *Index) Candidates(s *Scratch, doc Doc) []ID { /* ... */ }
 
 ## 7. Keep the hot accessor inlinable
 
-Before: the cached check and the slow load are one function, too large to inline,
-so every cached hit pays for a call.
+Before: a long slow path can prevent the cached check from inlining.
 
 ```go
 func (v *reader) value(attr int) docValue {
@@ -314,11 +314,10 @@ func (v *reader) value(attr int) docValue {
 }
 ```
 
-After: the fast path is tiny and inlines; the slow path is its own function.
+After: the common case is easy to see. The slow path has its own function.
 
 ```go
-// value reads an attribute at most once. It is small enough to inline; load
-// does the reading.
+// value reads an attribute at most once.
 func (v *reader) value(attr int) docValue {
 	if v.cache[attr].state != unread {
 		return v.cache[attr]
@@ -327,41 +326,55 @@ func (v *reader) value(attr int) docValue {
 }
 ```
 
-Confirm with `go build -gcflags=-m | grep 'can inline (\*reader).value'`.
+Check [the caller as well as the helper](verify.md#inlining-at-the-call-site).
+Benchmark cached hits and misses separately.
 
-## 8. Plain loops over closures on hot paths
+## 8. Share a traversal rule, not just a loop
 
-Before: an elegant iterator that allocates a closure on every call because it is
-not inlined.
+Before: every caller has to know that a tree is stored in a flat slice, that
+siblings skip entire subtrees, and that `-1` means the end.
 
 ```go
-func (c *cond) keys() iter.Seq[key] {
-	return func(yield func(key) bool) { /* ... */ }
-}
-
-for k := range c.keys() { // func literal escapes to heap
-	uses[k]++
+for i := nodes[parent].first; i != -1; i = nodes[i].sibling {
+	visit(i, &nodes[i])
 }
 ```
 
-After: a plain loop. Just as readable, and nothing escapes.
+After: `children` owns the traversal. The caller only needs to know which
+nodes it visits. Each iteration starts with its own cursor.
 
 ```go
-for _, v := range c.values {
-	uses[c.valueKey(v)]++
-}
-if c.prefix != "" {
-	uses[c.prefixKey()]++
+type node struct{ first, sibling int }
+type tree []node
+
+// children yields direct children in sibling order. The nodes are borrowed;
+// callers must not modify the tree during iteration.
+func (t tree) children(parent int) iter.Seq2[int, *node] {
+	return func(yield func(int, *node) bool) {
+		for i := t[parent].first; i != -1; i = t[i].sibling {
+			if !yield(i, &t[i]) {
+				return
+			}
+		}
+	}
 }
 ```
 
-Iterators are fine on cold paths. Check `-gcflags=-m` before using them where
-call counts are high.
+```go
+for i, child := range nodes.children(parent) {
+	visit(i, child)
+}
+```
+
+Use this when several callers need the rule. For an ordinary slice, `range`
+already says what the caller means. On hot paths measure the actual consumer,
+including early exit and a full traversal. An iterator that yields every byte
+can interrupt a loop that would otherwise process entire blocks.
 
 ## 9. Return a view, not a boxed value
 
-Before: each token comes back as an `any`. Strings, numbers and delimiters are
-boxed, so every call allocates, whether or not the caller needs the value.
+Before: each token comes back as an `any`. Decoding and boxing tokens can
+allocate even when the caller ignores the value.
 
 ```go
 // Token returns the next JSON token: Delim, bool, float64, Number, string or nil.
@@ -470,7 +483,7 @@ type Decoder struct {
 	state   func(*Decoder) ([]byte, error)
 }
 
-// NextToken is small enough to inline into callers.
+// NextToken delegates to the current state.
 func (d *Decoder) NextToken() ([]byte, error) { return d.state(d) }
 
 func (d *Decoder) stateObjectColon() ([]byte, error) {
@@ -488,3 +501,54 @@ func (d *Decoder) stateObjectColon() ([]byte, error) {
 
 This is a hot-loop tuning step: do it after the API and allocations are right,
 and keep it only if a benchmark shows the gain.
+
+## 14. Make the selection rule visible
+
+Two sources can supply the same value. Prefer keeping the original key, then
+use the lowest source index. A complete tie keeps the first match.
+
+Before: the reader must work out the preference while following the update.
+
+```go
+if candidate.sameKey && !best.sameKey ||
+	candidate.sameKey == best.sameKey && candidate.index < best.index {
+	best = candidate
+}
+```
+
+After: selection reads as a decision. The comparison owns the tie-break;
+`choose` owns traversal and the empty-input case.
+
+```go
+type match struct {
+	sameKey bool
+	index   int
+}
+
+func choose(matches []match) (match, bool) {
+	if len(matches) == 0 {
+		return match{}, false
+	}
+	best := matches[0]
+	for _, candidate := range matches[1:] {
+		if candidate.preferredTo(best) {
+			best = candidate
+		}
+	}
+	return best, true
+}
+
+func (m match) preferredTo(other match) bool {
+	if m.sameKey != other.sameKey {
+		return m.sameKey
+	}
+	return m.index < other.index
+}
+```
+
+Name the cases after the choice: “same key beats an earlier rename”, “among
+renames use the lowest source index”, “empty input has no match”. Give the
+competing matches different indexes and put the winner last in at least one
+case. If all choices produce the same final value, check the selected source
+too when that choice is part of the contract. A round trip alone can't tell
+you which source won.

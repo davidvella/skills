@@ -7,7 +7,7 @@ Markdown, so any harness that supports skills can use it.
 
 | Skill | What it does |
 | --- | --- |
-| [go-style](skills/go-style/SKILL.md) | Write, review and refactor Go that is easy to read and still fast: small low-complexity functions, performance designed into the API (after Dave Cheney's "API Design as a Performance Primitive"), and changes proven with benchmarks, allocation counts and escape analysis. |
+| [go-style](skills/go-style/SKILL.md) | Write, review and refactor Go so the implementation tells the reader what it does. Name decisions, make state changes explicit, design performance into the API and verify it at the call site. |
 | [plan-build-review](skills/plan-build-review/SKILL.md) | Language-agnostic staged multi-agent delivery: a master coordinator plans stages, injects domain skills and repo conventions, loops an implementer and an independent read-only reviewer on each stage until `APPROVED`, carries lessons learned forward, and runs a fresh unbiased full-branch review before opening a PR. |
 
 ## Install
